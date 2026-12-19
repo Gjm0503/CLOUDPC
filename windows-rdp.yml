@@ -1,0 +1,61 @@
+name: Windows Cloud RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: 1. Enable Remote Desktop
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+
+      - name: 2. Create Admin Account
+        env:
+          RDP_USER: ${{ secrets.RDP_USER }}
+          RDP_PASS: ${{ secrets.RDP_PASS }}
+        run: |
+          $Password = ConvertTo-SecureString $Env:RDP_PASS -AsPlainText -Force
+          if (Get-LocalUser -Name $Env:RDP_USER -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $Env:RDP_USER -Password $Password
+          } else {
+            New-LocalUser -Name $Env:RDP_USER -Password $Password -PasswordNeverExpires -AccountNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member $Env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $Env:RDP_USER -ErrorAction SilentlyContinue
+
+      - name: 3. Install & Connect Tailscale
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          RDP_USER: ${{ secrets.RDP_USER }}
+        run: |
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile "C:\tailscale.msi"
+          Start-Process msiexec -ArgumentList "/i C:\tailscale.msi /quiet /norestart" -Wait
+          Start-Sleep -Seconds 5
+          $ts = "C:\Program Files\Tailscale\tailscale.exe"
+          & $ts up --authkey="$Env:TS_AUTHKEY" --hostname="github-rdp-server"
+          Start-Sleep -Seconds 10
+          & $ts status
+          $ts_ip = (& $ts ip -4 | Select-Object -First 1)
+          if (-not $ts_ip) { Write-Host "Tailscale IP failed"; exit 1 }
+          Write-Host "=========================================="
+          Write-Host "  RDP READY"
+          Write-Host "  IP   : $ts_ip"
+          Write-Host "  USER : $Env:RDP_USER"
+          Write-Host "=========================================="
+
+      - name: 4. Keep Alive
+        run: |
+          for ($i = 1; $i -le 350; $i++) {
+            Start-Sleep -Seconds 60
+            Write-Host "[$i/350] Server running..."
+          }
+
+      - name: 5. Shutdown
+        if: always()
+        run: shutdown /s /t 10
